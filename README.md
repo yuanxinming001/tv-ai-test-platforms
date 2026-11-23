@@ -45,3 +45,9 @@ python -m unittest discover -s . -p test_console.py
 ```
 
 设备池、任务记录、日志、密钥及本地IDE配置不应提交。API密钥只保存在服务内存中。
+
+## 报告与更新
+
+任务结束后在执行台点击“查看 HTML 测试报告”。报告与原始证据位于本地data目录；历史任务可以按需生成报告。
+
+更新记录见 [CHANGELOG.md](CHANGELOG.md)。

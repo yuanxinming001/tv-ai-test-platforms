@@ -15,6 +15,7 @@ CONFIG = {'base_url': 'https://api.openai.com/v1', 'model': '', 'key': ''}
 LOCK = core.threading.RLock()
 RUNS = {}
 ACTIVE = None
+TASK_THREADS = {}
 DEVICE = ''
 CONFIRMED = False
 CONNECTIONS = {}
@@ -22,10 +23,31 @@ KEYS = {'UP': 19, 'DOWN': 20, 'LEFT': 21, 'RIGHT': 22, 'OK': 23, 'BACK': 4, 'HOM
 POOL_FILE = core.DATA / 'devices.json'
 POOL = core.json.loads(POOL_FILE.read_text(encoding='utf-8')) if POOL_FILE.exists() else {}
 
+def write_json_atomic(path, value):
+    with LOCK:
+        fd, name = tempfile.mkstemp(prefix=path.stem + '-', suffix='.tmp', dir=path.parent)
+        temp = core.Path(name)
+        try:
+            with core.os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(core.json.dumps(value, ensure_ascii=False))
+                stream.flush()
+                core.os.fsync(stream.fileno())
+            for attempt in range(8):
+                try:
+                    core.os.replace(temp, path)
+                    return
+                except PermissionError as exc:
+                    if attempt == 7:
+                        raise PermissionError('保存任务/设备数据失败：文件持续被占用或无写入权限，请关闭重复服务或占用文件的程序后重试。路径：' + str(path)) from exc
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 def save_pool():
-    temp = POOL_FILE.with_suffix('.tmp')
-    temp.write_text(core.json.dumps(POOL, ensure_ascii=False), encoding='utf-8')
-    temp.replace(POOL_FILE)
+    write_json_atomic(POOL_FILE, POOL)
 
 RUN_FILE = core.DATA / 'runs.json'
 if RUN_FILE.exists():
@@ -35,9 +57,53 @@ if RUN_FILE.exists():
         RUNS[item['id']] = item
 
 def persist():
-    temp = RUN_FILE.with_suffix('.tmp')
-    temp.write_text(core.json.dumps(list(RUNS.values()), ensure_ascii=False), encoding='utf-8')
-    temp.replace(RUN_FILE)
+    with LOCK:
+        write_json_atomic(RUN_FILE, list(RUNS.values()))
+
+def reconcile_task():
+    global ACTIVE
+    if ACTIVE:
+        task_id = ACTIVE[0]
+        thread = TASK_THREADS.get(task_id)
+        run = RUNS.get(task_id)
+        if thread is not None and not thread.is_alive():
+            if run and run['status'] in ['执行中', '停止中']:
+                run.update(status='执行失败', result='未完成', report='执行线程已退出，测试未完成。设备占用已释放，请重试。')
+            ACTIVE = None
+            try:
+                persist()
+            except OSError:
+                pass
+
+def start_task(run, cancel, target, args):
+    global ACTIVE
+    def guarded():
+        global ACTIVE
+        try:
+            target(*args)
+        except Exception as exc:
+            with LOCK:
+                run.update(status='执行失败', result='未完成', report='任务异常退出：' + str(exc))
+        finally:
+            with LOCK:
+                if run['status'] in ['执行中', '停止中']:
+                    run.update(status='执行失败', result='未完成', report='任务已退出但未完成，设备占用已释放。')
+                if ACTIVE and ACTIVE[0] == run['id']:
+                    ACTIVE = None
+                try:
+                    persist()
+                except OSError as exc:
+                    run['persistence_error'] = str(exc)
+    try:
+        persist()
+        thread = core.threading.Thread(target=guarded, daemon=True)
+        TASK_THREADS[run['id']] = thread
+        thread.start()
+    except Exception as exc:
+        run.update(status='执行失败', result='未完成', report='启动任务失败：' + str(exc))
+        ACTIVE = None
+        TASK_THREADS.pop(run['id'], None)
+        raise
 
 def shot(device):
     result = core.subprocess.run([core.shutil.which('adb') or 'adb', '-s', device, 'exec-out', 'screencap', '-p'], capture_output=True, timeout=30)
@@ -121,8 +187,10 @@ def worker(run, config, cancel):
         with LOCK:
             if cancel.is_set():
                 run.update(status='已停止', result='待确认', report='用户停止任务。已发出的请求或按键无法撤回。')
-            persist()
-            ACTIVE = None
+            try:
+                persist()
+            finally:
+                ACTIVE = None
 
 def stability_worker(run, config, cancel):
     global ACTIVE
@@ -135,19 +203,127 @@ def stability_worker(run, config, cancel):
             run['steps'].append({'step': len(run['steps']) + 1, 'action': action, 'reason': reason})
             run['steps'] = run['steps'][-100:]
             persist()
+    run['config'] = config
+    last_command = []
+    def checked_adb(*args, **kwargs):
+        last_command[:] = args
+        return core.adb(*args, **kwargs)
     try:
-        result = execute(run['device'], run['package'], config, cancel, core.adb, emit, folder)
+        result = execute(run['device'], run['package'], config, cancel, checked_adb, emit, folder)
         run.update(result)
         run['status'] = '已完成'
         run['progress'] = 100
     except Exception as exc:
-        run.update(status='执行失败', result='待确认', report=str(exc))
+        from test_modules.stability.errors import describe_failure
+        details = describe_failure(exc, last_command)
+        run.update(status='执行失败', result='未完成', report=details['summary'], error=details)
+        (folder / 'error.json').write_text(core.json.dumps(details, ensure_ascii=False, indent=2), encoding='utf-8')
     finally:
         with LOCK:
             if cancel.is_set():
                 run.update(status='已停止', result='待确认')
-            persist()
-            ACTIVE = None
+            try:
+                from reporting.html_report import generate
+                run['report_url'] = generate(run, folder)
+            except Exception as report_error:
+                run['report'] += '\n报告生成失败：' + str(report_error)
+            try:
+                persist()
+            finally:
+                ACTIVE = None
+
+
+APP_RESULTS = {}
+APP_LOADING = set()
+APP_GUARD = core.threading.Lock()
+
+def read_apps(serial):
+    output = core.adb('-s', serial, 'shell', 'pm', 'list', 'packages', '-f', timeout=10)
+    system_output = core.adb('-s', serial, 'shell', 'pm', 'list', 'packages', '-s')
+    system_packages = {line.removeprefix('package:').strip() for line in system_output.splitlines() if line.startswith('package:')}
+    paths_by_package = {line.removeprefix('package:').rsplit('=', 1)[1]: line.removeprefix('package:').rsplit('=', 1)[0] for line in output.splitlines() if line.startswith('package:') and '=' in line}
+    allowed_system = {'com.dangbei.leard.leradlauncher'}
+    packages = sorted(package for package in paths_by_package if package not in system_packages or package in allowed_system)
+    names_file = core.DATA / 'app-names.json'
+    names = core.json.loads(names_file.read_text(encoding='utf-8')) if names_file.exists() else {}
+    aliases_file = core.ROOT / 'app-aliases.json'
+    aliases = core.json.loads(aliases_file.read_text(encoding='utf-8')) if aliases_file.exists() else {}
+    initial = [{'package': package, 'name': aliases.get(package, names.get(serial + ':' + paths_by_package[package], package)), 'icon': None, 'system': package in system_packages} for package in packages]
+    APP_RESULTS[serial] = {'apps': initial, 'loading': True}
+
+    apps = []
+    warning = None
+    try:
+        from androguard.core.apk import APK
+        from loguru import logger
+        logger.disable('androguard')
+    except ImportError:
+        APK = None
+        warning = '缺少应用名称解析依赖，请运行 pip install -r requirements.txt 后重启服务'
+    for package in packages:
+        name = package
+        icon = None
+        if APK:
+            try:
+                path = paths_by_package[package]
+                if path:
+                    cache = core.DATA / 'app-names.json'
+                    labels = core.json.loads(cache.read_text(encoding='utf-8')) if cache.exists() else {}
+                    cache_key = serial + ':' + path
+                    name = labels.get(cache_key, '')
+                    icon_cache = core.DATA / 'app-icons.json'
+                    icons = core.json.loads(icon_cache.read_text(encoding='utf-8')) if icon_cache.exists() else {}
+                    icon = icons.get(cache_key)
+                    if not name or cache_key not in icons:
+                        with tempfile.TemporaryDirectory() as temp:
+                            local = str(core.Path(temp) / 'app.apk')
+                            core.adb('-s', serial, 'pull', path, local, timeout=60)
+                            apk = APK(local)
+                            name = apk.get_app_name() or package
+                            for density in [65536, 640, 480, 320, 240, 160]:
+                                asset = apk.get_app_icon(max_dpi=density)
+                                if not asset:
+                                    continue
+                                blob = apk.get_file(asset)
+                                mime = 'image/png' if blob.startswith(b'\x89PNG\r\n\x1a\n') else 'image/webp' if blob.startswith(b'RIFF') and blob[8:12] == b'WEBP' else 'image/jpeg' if blob.startswith(b'\xff\xd8\xff') else None
+                                if mime and len(blob) <= 524288:
+                                    icon = 'data:' + mime + ';base64,' + base64.b64encode(blob).decode()
+                                    break
+                            icons[cache_key] = icon
+                            temp_icons = icon_cache.with_suffix('.tmp')
+                            temp_icons.write_text(core.json.dumps(icons), encoding='utf-8')
+                            temp_icons.replace(icon_cache)
+                        if name.startswith('@'):
+                            name = package
+                        if name:
+                            labels[cache_key] = name
+                            temp_cache = cache.with_suffix('.tmp')
+                            temp_cache.write_text(core.json.dumps(labels, ensure_ascii=False), encoding='utf-8')
+                            temp_cache.replace(cache)
+            except Exception:
+                name = package
+                if 'cache_key' in locals():
+                    labels[cache_key] = package
+                    icons[cache_key] = None
+                    cache.write_text(core.json.dumps(labels, ensure_ascii=False), encoding='utf-8')
+                    icon_cache.write_text(core.json.dumps(icons), encoding='utf-8')
+        aliases_path = core.ROOT / 'app-aliases.json'
+        aliases = core.json.loads(aliases_path.read_text(encoding='utf-8')) if aliases_path.exists() else {}
+        name = aliases.get(package, name or package)
+        apps.append({'package': package, 'name': name, 'icon': icon, 'system': package in system_packages})
+        APP_RESULTS[serial] = {'apps': list(apps) + initial[len(apps):], 'loading': True}
+    return {'apps': apps, 'warning': warning}
+
+def load_apps_background(serial):
+    try:
+        result = read_apps(serial)
+        result["loading"] = False
+        APP_RESULTS[serial] = result
+    except Exception as exc:
+        APP_RESULTS[serial] = {**APP_RESULTS.get(serial, {"apps": []}), "loading": False, "warning": str(exc)}
+    finally:
+        with APP_GUARD:
+            APP_LOADING.discard(serial)
 
 class Handler(core.Handler):
     def do_GET(self):
@@ -218,74 +394,31 @@ class Handler(core.Handler):
                     info['storage'] = f'{int(fields[3]) / 1024 / 1024:.1f} GB'
                     break
             return self.reply(info)
+        if path.startswith('/reports/'):
+            match = re.fullmatch(r'/reports/([a-f0-9]{12})\.html', path)
+            if not match:
+                return self.reply({'error': '报告路径无效'}, 400)
+            folder = core.DATA / match.group(1)
+            run = RUNS.get(match.group(1))
+            if not run or run['status'] in ['执行中', '停止中']:
+                return self.reply({'error': '任务尚未结束或不存在'}, 400)
+            from reporting.html_report import generate
+            generate(run, folder)
+            return self.reply((folder / 'report.html').read_text(encoding='utf-8'), content_type='text/html; charset=utf-8')
         if path == '/api/state':
             with LOCK:
-                return self.reply({'device': DEVICE, 'confirmed': CONFIRMED, 'configured': bool(CONFIG['key'] and CONFIG['model']), 'base_url': CONFIG['base_url'], 'model': CONFIG['model'], 'runs': list(reversed(list(RUNS.values())))})
+                reconcile_task()
+                return self.reply({'device': DEVICE, 'confirmed': CONFIRMED, 'configured': bool(CONFIG['key'] and CONFIG['model']), 'base_url': CONFIG['base_url'], 'model': CONFIG['model'], 'runs': [{**run, 'steps': []} for run in reversed(list(RUNS.values()))]})
         if path == '/api/apps':
             try:
                 if not DEVICE:
                     raise ValueError('请先连接盒子')
                 serial = DEVICE
-                output = core.adb('-s', serial, 'shell', 'pm', 'list', 'packages', '-3')
-                packages = sorted(x.removeprefix('package:').strip() for x in output.splitlines() if x.startswith('package:'))
-                apps = []
-                warning = None
-                try:
-                    from androguard.core.apk import APK
-                    from loguru import logger
-                    logger.disable('androguard')
-                except ImportError:
-                    APK = None
-                    warning = '缺少应用名称解析依赖，请运行 pip install -r requirements.txt 后重启服务'
-                for package in packages:
-                    name = package
-                    icon = None
-                    if APK:
-                        try:
-                            paths = core.adb('-s', serial, 'shell', 'pm', 'path', package).splitlines()
-                            paths = [line.removeprefix('package:').strip() for line in paths if line.startswith('package:')]
-                            path = next((p for p in paths if p.endswith('/base.apk')), paths[0] if paths else '')
-                            if path:
-                                cache = core.DATA / 'app-names.json'
-                                labels = core.json.loads(cache.read_text(encoding='utf-8')) if cache.exists() else {}
-                                cache_key = serial + ':' + path
-                                name = labels.get(cache_key, '')
-                                icon_cache = core.DATA / 'app-icons.json'
-                                icons = core.json.loads(icon_cache.read_text(encoding='utf-8')) if icon_cache.exists() else {}
-                                icon = icons.get(cache_key)
-                                if not name or cache_key not in icons:
-                                    with tempfile.TemporaryDirectory() as temp:
-                                        local = str(core.Path(temp) / 'app.apk')
-                                        core.adb('-s', serial, 'pull', path, local, timeout=60)
-                                        apk = APK(local)
-                                        name = apk.get_app_name() or package
-                                        for density in [65536, 640, 480, 320, 240, 160]:
-                                            asset = apk.get_app_icon(max_dpi=density)
-                                            if not asset:
-                                                continue
-                                            blob = apk.get_file(asset)
-                                            mime = 'image/png' if blob.startswith(b'\x89PNG\r\n\x1a\n') else 'image/webp' if blob.startswith(b'RIFF') and blob[8:12] == b'WEBP' else 'image/jpeg' if blob.startswith(b'\xff\xd8\xff') else None
-                                            if mime and len(blob) <= 524288:
-                                                icon = 'data:' + mime + ';base64,' + base64.b64encode(blob).decode()
-                                                break
-                                        icons[cache_key] = icon
-                                        temp_icons = icon_cache.with_suffix('.tmp')
-                                        temp_icons.write_text(core.json.dumps(icons), encoding='utf-8')
-                                        temp_icons.replace(icon_cache)
-                                    if name.startswith('@'):
-                                        name = package
-                                    if name != package:
-                                        labels[cache_key] = name
-                                        temp_cache = cache.with_suffix('.tmp')
-                                        temp_cache.write_text(core.json.dumps(labels, ensure_ascii=False), encoding='utf-8')
-                                        temp_cache.replace(cache)
-                        except Exception:
-                            name = package
-                    aliases_path = core.ROOT / 'app-aliases.json'
-                    aliases = core.json.loads(aliases_path.read_text(encoding='utf-8')) if aliases_path.exists() else {}
-                    name = aliases.get(package, name or package)
-                    apps.append({'package': package, 'name': name, 'icon': icon})
-                return self.reply({'apps': apps, 'warning': warning})
+                with APP_GUARD:
+                    if serial not in APP_LOADING and (serial not in APP_RESULTS or parse_qs(urlsplit(self.path).query).get('refresh') == ['1']):
+                        APP_LOADING.add(serial)
+                        core.threading.Thread(target=load_apps_background, args=(serial,), daemon=True).start()
+                    return self.reply({**APP_RESULTS.get(serial, {'apps': []}), 'loading': serial in APP_LOADING})
             except Exception as exc:
                 return self.reply({'error': str(exc)}, 400)
         if path == '/api/screenshot':
@@ -344,6 +477,7 @@ class Handler(core.Handler):
                         RUNS[ACTIVE[0]]['status'] = '停止中'
                         persist()
                     return self.reply({'message': '已请求停止；等待当前请求结束，不再发出后续动作'})
+                reconcile_task()
                 if ACTIVE:
                     raise ValueError('当前有任务运行，请先停止并等待结束')
                 if self.path == '/api/pool/save':
@@ -451,8 +585,7 @@ class Handler(core.Handler):
                     RUNS[run['id']] = run
                     cancel = core.threading.Event()
                     ACTIVE = (run['id'], cancel)
-                    persist()
-                    core.threading.Thread(target=stability_worker, args=(run, config, cancel), daemon=True).start()
+                    start_task(run, cancel, stability_worker, (run, config, cancel))
                     return self.reply({'message': '稳定性测试已启动', 'id': run['id']}, 201)
                 if self.path == '/api/run':
                     raise ValueError('AI 模块暂未接入，当前不可执行')
@@ -470,8 +603,7 @@ class Handler(core.Handler):
                     RUNS[run['id']] = run
                     cancel = core.threading.Event()
                     ACTIVE = (run['id'], cancel)
-                    persist()
-                    core.threading.Thread(target=worker, args=(run, dict(CONFIG), cancel), daemon=True).start()
+                    start_task(run, cancel, worker, (run, dict(CONFIG), cancel))
                     return self.reply({'message': 'AI任务已启动', 'id': run['id']}, 201)
                 return self.reply({'error': 'Not found'}, 404)
         except Exception as exc:
