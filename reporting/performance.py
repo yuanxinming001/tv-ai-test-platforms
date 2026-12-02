@@ -67,10 +67,45 @@ def render(folder, run):
         findings.append(f'电量首尾变化 {delta:+.1f} 个百分点。'+('采样期间存在外部供电，不能直接推断耗电速率。' if charging else '电量为粗粒度读数，短时变化不能直接换算能耗。'))
     else:
         findings.append('未采集到有效电池数据；电视盒子通常无电池，不展示虚假的0%电量。')
-    findings.append('当前未配置设备型号对应的性能通过阈值。以下为描述性分析与排查线索，不自动判定性能通过或失败。')
+    reasons=[]
+    review=False
+    if len(memory)>=3:
+        growth=memory[-1][1]-memory[0][1]
+        ratio=growth/max(memory[0][1],1)
+        rising=sum(b[1]>a[1] for a,b in zip(memory,memory[1:]))/(len(memory)-1)
+        if ratio>=.2 and rising>=.8:
+            review=True
+            reasons.append(f'内存增长{ratio:.1%}，且{rising:.0%}的区间上升，建议延长运行并检查回收；此规则仅提示趋势，不确认泄漏。')
+        else:
+            reasons.append('内存未达到本报告的持续增长提示条件（首尾增长≥20%，且≥80%的采样区间上升）。')
+    if cpu:
+        high=sum(v>=80 for _,v in cpu)/len(cpu)
+        if high>=.3:
+            review=True
+            reasons.append(f'{high:.0%}的CPU采样达到单核80%以上，建议结合核心数和场景复核负载；不直接判为性能故障。')
+        else:
+            reasons.append('CPU未达到本报告的持续负载提示条件（≥30%的采样点达到单核80%）。')
+    if run.get('status')!='已完成':
+        conclusion='测试未完整结束，无法给出完整性能结论'
+        color='#ad6720'
+    elif run.get('result')=='失败' or run.get('error'):
+        conclusion='检测到异常，测试未通过或未完成，请查看分类日志'
+        color='#c6283b'
+    elif review:
+        conclusion='存在需复核的性能趋势'
+        color='#c6283b'
+    elif len(memory)<3 or len(cpu)<3:
+        conclusion='有效采样不足，性能结论待确认'
+        color='#ad6720'
+    else:
+        conclusion='本次内存与CPU采样未见明显异常趋势'
+        color='#187e5f'
+    reasons.append('结论范围仅限本次采样和上述提示规则；不等同于全面稳定性通过。无电池数据不影响内存与CPU分析。')
+    verdict='<div style="border-left:4px solid '+color+';background:#f7f9fc;padding:16px 20px;border-radius:8px;margin:16px 0"><strong style="color:'+color+'">结论：'+html.escape(conclusion)+'</strong><ul>'+''.join('<li>'+html.escape(x)+'</li>' for x in reasons)+'</ul></div>'
+
     css='<style>.performance-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.metric-chart{padding:18px;border:1px solid #e2e9f3;border-radius:12px;min-width:0}.metric-chart svg{display:block;width:100%}.metric-chart p{font-size:12px;line-height:1.7}.analysis li{margin:12px 0;line-height:1.7}.metric-table{max-height:350px;overflow:auto}@media(max-width:750px){.performance-grid{grid-template-columns:1fr}}</style>'
     table='<table><tr><th>秒</th>'+''.join('<th>'+html.escape(title+' ('+unit+')')+'</th>' for _,title,unit in SPECS)+'</tr>'
     for row in records:
         table+='<tr><td>'+str(round(row['time'],1))+'</td>'+''.join('<td>'+('%.2f'%row[key] if key in row else '未采集')+'</td>' for key,_,_ in SPECS)+'</tr>'
     table+='</table>'
-    return css+'<section><h2>性能分析摘要</h2><p>总采样 '+str(len(records))+' 次；图表空缺代表未采集或不支持，不能视为正常。</p><ul class="analysis">'+''.join('<li>'+html.escape(f)+'</li>' for f in findings)+'</ul><div class="performance-grid">'+''.join(chart(points(records,key),title,unit) for key,title,unit in SPECS)+'</div><details><summary>展开完整性能采样</summary><div class="metric-table">'+table+'</div></details></section>'
+    return css+'<section><h2>性能分析摘要</h2>'+verdict+'<p>总采样 '+str(len(records))+' 次；图表空缺代表未采集或不支持，不能视为正常。</p><ul class="analysis">'+''.join('<li>'+html.escape(f)+'</li>' for f in findings)+'</ul><div class="performance-grid">'+''.join(chart(points(records,key),title,unit) for key,title,unit in SPECS)+'</div><details><summary>展开完整性能采样</summary><div class="metric-table">'+table+'</div></details></section>'

@@ -108,5 +108,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     from console import Handler
     port = int(os.environ.get('PORT', '8765'))
-    print(f'TV AI Test Platform: http://127.0.0.1:{port}', flush=True)
-    ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
+    print(f'Local: http://127.0.0.1:{port} | LAN: http://<your-PC-IP>:{port}', flush=True)
+    ThreadingHTTPServer(('0.0.0.0', port), Handler).serve_forever()

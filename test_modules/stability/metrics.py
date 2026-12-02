@@ -34,20 +34,38 @@ def collect(adb, device, package, memory):
     cpu = query('top', '-b', '-n', '2', '-d', '1')
     battery = query('dumpsys', 'battery')
     metrics = parse(memory, '', battery, package)
-    # Last header belongs to the second top sample, measured over a new interval.
-    lines = cpu.splitlines()
-    headers = [i for i, line in enumerate(lines) if re.search(r'\bPID\b', line) and '%CPU' in line]
-    if len(headers) >= 2:
-        header = lines[headers[-1]].replace('[', '').replace(']', '').split()
-        index = header.index('%CPU')
-        values = []
-        for line in lines[headers[-1]+1:]:
-            fields = line.split()
-            if len(fields) > index and fields[0].isdigit() and any(word == package or word.startswith(package + ':') for word in fields):
-                try:
-                    values.append(float(fields[index].rstrip('%')))
-                except ValueError:
-                    pass
-        if values:
-            metrics['cpu_percent'] = sum(values)
+    try:
+        value = parse_top(cpu, package)
+        if value is not None:
+            metrics['cpu_percent'] = value
+        else:
+            errors.append('CPU未采集：缺少第二次采样、无法识别表头或未找到目标进程')
+    except Exception as exc:
+        errors.append('CPU解析失败（测试继续）：' + str(exc))
     return {'metrics': metrics, 'cpu_source': 'top_second_sample', 'cpuinfo': cpu, 'battery': battery, 'metric_errors': errors}
+
+def parse_top(output, package):
+    lines = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', output).splitlines()
+    aliases = {'%CPU', 'CPU%', '%CPU[S]'}
+    headers = []
+    for i, line in enumerate(lines):
+        fields = line.replace('[', ' ').replace(']', ' ').split()
+        if 'PID' in fields and any(field.upper() in aliases for field in fields):
+            headers.append((i, fields))
+    if len(headers) < 2:
+        return None
+    start, header = headers[-1]
+    index = next(i for i, field in enumerate(header) if field.upper() in aliases)
+    pid_index = header.index('PID')
+    values = []
+    for line in lines[start+1:]:
+        fields = line.split()
+        if len(fields) <= max(index, pid_index) or not fields[pid_index].isdigit():
+            continue
+        if not any(word == package or word.startswith(package + ':') for word in fields):
+            continue
+        try:
+            values.append(float(fields[index].rstrip('%')))
+        except ValueError:
+            continue
+    return sum(values) if values else None
