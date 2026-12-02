@@ -1,0 +1,55 @@
+import tempfile
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import unittest
+import regression as r
+class RegressionTests(unittest.TestCase):
+ def test_drafts_require_actual_execution(self):
+  run=dict(id='a'*12,kind='ai',normalized_start=True,package='com.test',steps=[dict(step=1,action='OK',reason='首页',image='/evidence/'+ 'a'*12+'/1.png'),dict(step=2,action='DONE',reason='详情页',image='/evidence/'+'a'*12+'/2.png')])
+  self.assertEqual(r.drafts(run,None),[])
+  run['steps'][0]['executed']=True
+  case=r.drafts(run,None)[0]
+  self.assertEqual(len(case['path']),1);self.assertEqual(case['image'],run['steps'][1]['image']);self.assertFalse(case['confirmed'])
+ def test_mismatch_prevents_confirmation_key_and_embeds_report(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);source=root/('a'*12);source.mkdir();(source/'1.png').write_bytes(b'png')
+   baseline='/evidence/'+'a'*12+'/1.png'
+   case=dict(name='打开详情',expected='详情',image=baseline,path=[dict(action='OK',expected='首页焦点',image=baseline)])
+   run=dict(id='b'*12,device='mock',package='com.test',cases=[case],minutes=1,steps=[],status='执行中',result='待确认')
+   c=SimpleNamespace(core=SimpleNamespace(DATA=root,adb=Mock()),shot=Mock(return_value=b'png'),key=Mock(),persist=Mock(),decide=Mock(return_value=dict(action='WAIT',reason='<bad>',result='失败')),LOCK=threading.RLock(),ACTIVE=None)
+   event=threading.Event()
+   with patch.object(event,'wait',return_value=False):r.execute(run,{},event,c)
+   c.key.assert_not_called();self.assertEqual(run['result'],'失败')
+   body=(root/run['id']/'report.html').read_text(encoding='utf-8')
+   self.assertIn('data:image/png;base64,',body);self.assertIn('&lt;bad&gt;',body)
+ def test_unsafe_evidence_path_rejected(self):
+  with self.assertRaises(ValueError):r.evidence(None,'/evidence/../../secret')
+
+class LearningSummaryTests(unittest.TestCase):
+ def test_unique_features_and_unknown_total(self):
+  with tempfile.TemporaryDirectory() as temp:
+   c=SimpleNamespace(core=SimpleNamespace(DATA=Path(temp)),RUNS={})
+   self.assertEqual(r.learning_summary(c),[])
+   c.RUNS={'a':dict(id='a'*12,kind='ai',package='com.test',status='已完成',steps=[],coverage={'首页':{'status':'已验证','actual':'正常'},'设置':{'status':'未执行'}}),'b':dict(id='b'*12,kind='ai',package='com.test',status='已完成',steps=[],coverage={'首页':{'status':'已验证'}})}
+   app=r.learning_summary(c)[0]
+   self.assertEqual(app['discovered'],2);self.assertEqual(app['coverage_percent'],50);self.assertEqual(len(app['records']),2)
+
+class AutomaticBaselineTests(unittest.TestCase):
+ def test_only_successful_replay_becomes_available(self):
+  import uuid
+  source=dict(id='a'*12,device='mock',package='com.test',exploration={'minutes':1})
+  cases={str(i):dict(id=str(i),source=source['id']) for i in range(2)}
+  c=SimpleNamespace(core=SimpleNamespace(uuid=uuid,DATA=Path('.')),RUNS={},persist=Mock(),write_json_atomic=Mock())
+  def execute(run,config,cancel,context):
+   self.assertTrue(config['preserve_active'])
+   run['case_results']=[{'status':'通过'},{'status':'待确认'}]
+  with patch.object(r,'sync',return_value=cases),patch.object(r,'load',return_value=cases),patch.object(r,'execute',side_effect=execute):
+   r.auto_validate(source,{},threading.Event(),c)
+  self.assertTrue(cases['0']['auto_validated']);self.assertFalse(cases['1']['auto_validated'])
+  self.assertEqual(cases['1']['validation_status'],'待复核')
+ def test_cancel_does_not_start_replay(self):
+  event=threading.Event();event.set()
+  with patch.object(r,'sync') as sync:r.auto_validate({}, {},event,None)
+  sync.assert_not_called()

@@ -132,9 +132,12 @@ def decide(config, goal, history, png):
     if config.get('exploration'):
         from exploration import POLICY
         prompt = POLICY
+    prompt = config.get('policy', prompt)
     payload = {'model': config['model'], 'messages': [{'role': 'system', 'content': prompt},
         {'role': 'user', 'content': [{'type': 'text', 'text': core.json.dumps({'goal': goal, 'history': history}, ensure_ascii=False)},
         {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode()}}]}]}
+    if config.get('baseline_png'):
+        payload['messages'][1]['content'].append({'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(config['baseline_png']).decode()}})
     request = urllib.request.Request(config['base_url'].rstrip('/') + '/chat/completions', data=core.json.dumps(payload).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + config['key']})
     try:
         with urllib.request.urlopen(request, timeout=config.get('request_timeout', 60)) as response:
@@ -424,6 +427,14 @@ class Handler(core.Handler):
                     info['storage'] = f'{int(fields[3]) / 1024 / 1024:.1f} GB'
                     break
             return self.reply(info)
+        if path == '/api/regression/summary':
+            from regression import learning_summary
+            with LOCK:
+                return self.reply({'apps': learning_summary(__import__(__name__))})
+        if path == '/api/regression/cases':
+            from regression import sync
+            with LOCK:
+                return self.reply({'cases': list(sync(__import__(__name__)).values()), 'learning': [{'id': r['id'], 'package': r['package'], 'status': r['status'], 'steps': len(r.get('steps', [])), 'compatible': bool(r.get('normalized_start')), 'executed': sum(bool(x.get('executed')) for x in r.get('steps', []))} for r in RUNS.values() if r.get('kind') == 'ai']})
         if path.startswith('/reports/'):
             match = re.fullmatch(r'/reports/([a-f0-9]{12})\.html', path)
             if not match:
@@ -432,6 +443,8 @@ class Handler(core.Handler):
             run = RUNS.get(match.group(1))
             if not run or run['status'] in ['执行中', '停止中']:
                 return self.reply({'error': '任务尚未结束或不存在'}, 400)
+            if run.get('kind') == 'regression':
+                return self.reply((folder / 'report.html').read_text(encoding='utf-8'), content_type='text/html; charset=utf-8')
             if run.get('kind') == 'ai':
                 from exploration import report as generate
             else:
@@ -617,6 +630,29 @@ class Handler(core.Handler):
                 if self.path == '/api/key':
                     key(DEVICE, data.get('key'))
                     return self.reply({'message': '按键已发送'})
+                if self.path == '/api/regression/run':
+                    from regression import sync, execute
+                    if not CONFIRMED or core.adb('-s', DEVICE, 'get-state', timeout=10).strip() != 'device':
+                        raise ValueError('请先确认在线设备')
+                    store = sync(__import__(__name__))
+                    ids = data.get('case_ids', [])
+                    if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or any(not isinstance(x,str) for x in ids):
+                        raise ValueError('请选择1至50条可回归用例')
+                    cases = [store.get(x) for x in dict.fromkeys(ids)]
+                    package = str(data.get('package', ''))
+                    if any(not x or not x.get('auto_validated') or x['package'] != package for x in cases):
+                        raise ValueError('所选用例尚未通过自动校验或不属于当前应用')
+                    minutes = int(data.get('regression_minutes', 15))
+                    if not 1 <= minutes <= 120: raise ValueError('预算应为1至120分钟')
+                    provider = data.get('regression_provider', 'codex')
+                    if provider not in ['codex','api']: raise ValueError('无效执行方式')
+                    if provider == 'api' and (not CONFIG['key'] or not CONFIG['model']): raise ValueError('请先保存模型API配置')
+                    run = dict(id=core.uuid.uuid4().hex[:12],device=DEVICE,package=package,goal='回归测试 · '+str(len(cases))+'条用例',status='执行中',result='待确认',report='准备回归',steps=[],kind='regression',cases=cases,minutes=minutes,provider=provider)
+                    RUNS[run['id']] = run
+                    cancel = core.threading.Event()
+                    ACTIVE = (run['id'], cancel)
+                    start_task(run,cancel,execute,(run,{**CONFIG,'provider':provider,'cancel':cancel},cancel,__import__(__name__)))
+                    return self.reply({'message':'回归测试已启动','id':run['id']},201)
                 if self.path == '/api/stability/run':
                     from test_modules.stability import validate
                     if not CONFIRMED or core.adb('-s', DEVICE, 'get-state', timeout=10).strip() != 'device':

@@ -49,6 +49,8 @@ def execute(run, config, cancel, c):
     try:
         if cancel.is_set():
             return
+        c.core.adb('-s', run['device'], 'shell', 'am', 'force-stop', run['package'])
+        run['normalized_start'] = True
         c.core.adb('-s', run['device'], 'shell', 'monkey', '-p', run['package'], '-c', 'android.intent.category.LAUNCHER', '1')
         if cancel.wait(2):
             return
@@ -92,6 +94,8 @@ def execute(run, config, cancel, c):
                 raise ValueError('探索模式不允许离开应用回到桌面')
             if name in c.KEYS:
                 c.key(run['device'], name)
+            entry['executed'] = True
+            c.persist()
             if cancel.wait(min(2, max(0, deadline-time.monotonic()))):
                 break
         else:
@@ -107,6 +111,12 @@ def execute(run, config, cancel, c):
             run['report_url'] = report(run, folder)
         except Exception as exc:
             run['report'] += '\n报告生成失败：'+str(exc)
+        try:
+            from regression import auto_validate
+            auto_validate(run, config, cancel, c)
+        except Exception as exc:
+            run['report'] += '\n自动校验未完成：' + str(exc)
+        if cancel.is_set(): run['status'] = '已停止'
         with c.LOCK:
             c.ACTIVE = None
             c.persist()

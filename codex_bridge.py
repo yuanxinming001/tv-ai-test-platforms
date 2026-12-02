@@ -24,9 +24,12 @@ def decide(config, goal, history, png):
         root = Path(directory)
         image = root/'screen.png'; image.write_bytes(png)
         output = root/'answer.json'
-        prompt = POLICY + '\n仅分析附图并返回JSON，不调用工具、不执行命令，不读取其他文件。遥控动作由外部平台执行。\n' + json.dumps({'goal':goal,'history':history},ensure_ascii=False)
+        prompt = config.get('policy', POLICY) + '\n仅分析附图并返回JSON，不调用工具、不执行命令，不读取其他文件。遥控动作由外部平台执行。\n' + json.dumps({'goal':goal,'history':history},ensure_ascii=False)
         (root/'prompt.txt').write_text(prompt,encoding='utf-8')
         command = [executable(), 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'features.apps=false', '-c', 'features.plugins=false', '-C', directory, '--image', str(image), '--output-last-message', str(output), '-']
+        if config.get('baseline_png'):
+            baseline = root/'baseline.png'; baseline.write_bytes(config['baseline_png'])
+            command[-1:-1] = ['--image', str(baseline)]
         env = dict(os.environ)
         env.pop('OPENAI_API_KEY', None)
         # Windows desktop proxy settings are not automatically used by every CLI transport.
