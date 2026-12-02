@@ -30,7 +30,7 @@ class RegressionTests(unittest.TestCase):
 class LearningSummaryTests(unittest.TestCase):
  def test_unique_features_and_unknown_total(self):
   with tempfile.TemporaryDirectory() as temp:
-   c=SimpleNamespace(core=SimpleNamespace(DATA=Path(temp)),RUNS={})
+   c=SimpleNamespace(core=SimpleNamespace(DATA=Path(temp)),RUNS={},write_json_atomic=Mock())
    self.assertEqual(r.learning_summary(c),[])
    c.RUNS={'a':dict(id='a'*12,kind='ai',package='com.test',status='已完成',steps=[],coverage={'首页':{'status':'已验证','actual':'正常'},'设置':{'status':'未执行'}}),'b':dict(id='b'*12,kind='ai',package='com.test',status='已完成',steps=[],coverage={'首页':{'status':'已验证'}})}
    app=r.learning_summary(c)[0]
@@ -53,3 +53,12 @@ class AutomaticBaselineTests(unittest.TestCase):
   event=threading.Event();event.set()
   with patch.object(r,'sync') as sync:r.auto_validate({}, {},event,None)
   sync.assert_not_called()
+
+class BatchReviewTests(unittest.TestCase):
+ def test_review_promotes_only_passed_cases(self):
+  store={'a':{},'b':{},'c':{}}
+  run={'id':'review','cases':[{'id':'a'},{'id':'b'},{'id':'c'}],'case_results':[{'status':'通过'},{'status':'失败'}]}
+  r.apply_review_results(store,run)
+  self.assertTrue(store['a']['auto_validated'])
+  self.assertFalse(store['b']['auto_validated']);self.assertFalse(store['c']['auto_validated'])
+  self.assertEqual(store['c']['validation_result'],'未执行')

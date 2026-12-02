@@ -27,7 +27,8 @@ def drafts(run, c):
         path=[{'action':s['action'],'expected':s.get('reason',''),'image':s['image'],'step':s['step']} for s in steps[:i]]
         if any(s['action'] not in ['UP','DOWN','LEFT','RIGHT','OK','BACK','WAIT'] for s in path):
             continue
-        result.append(dict(id=run['id']+'-'+str(step['step']),source=run['id'],package=run['package'],name='学习路径 · 第'+str(step['step'])+'步',expected=step['reason'],image=step['image'],path=path,confirmed=False,precondition='同一应用与账号状态；从强制停止后启动应用开始；保持登录、网络与内容条件一致。'))
+        feature = next((name for name,value in run.get('coverage',{}).items() if value.get('step')==step['step'] and value.get('status')=='已验证'), '')
+        result.append(dict(feature=feature, app_version=run.get('app_version','unknown'), id=run['id']+'-'+str(step['step']),source=run['id'],package=run['package'],name='学习路径 · 第'+str(step['step'])+'步',expected=step['reason'],image=step['image'],path=path,confirmed=False,precondition='同一应用与账号状态；从强制停止后启动应用开始；保持登录、网络与内容条件一致。'))
     return result
 
 def sync(c):
@@ -35,7 +36,12 @@ def sync(c):
     for run in c.RUNS.values():
         if run['status'] not in ['执行中','停止中']:
             for case in drafts(run,c):
-                store.setdefault(case['id'],case)
+                if case['id'] in store: continue
+                signature = lambda item: (item['package'], item.get('app_version','unknown'), tuple(x['action'] for x in item['path']), item.get('feature') or item['expected'])
+                duplicate = next((item for item in store.values() if signature(item)==signature(case)), None)
+                if duplicate and (duplicate.get('auto_validated') or source_order.get(duplicate['source'],-1)>=source_order.get(case['source'],-1)): continue
+                if duplicate: store.pop(duplicate['id'])
+                store[case['id']] = case
     c.write_json_atomic(c.core.DATA/'regression.json',store)
     return store
 
@@ -113,10 +119,7 @@ def report(run,folder,c=None):
 
 
 def learning_summary(c):
-    cases=load(c)
-    for run in c.RUNS.values():
-        if run['status'] not in ['执行中','停止中']:
-            for case in drafts(run,c): cases.setdefault(case['id'],case)
+    cases=sync(c)
     apps={}
     for run in c.RUNS.values():
         if run.get('kind')!='ai': continue
@@ -150,3 +153,18 @@ def auto_validate(source, config, cancel, c):
         passed=result['status']=='通过'
         store[item['id']].update(auto_validated=passed,confirmed=passed,validation_status='可回归' if passed else '待复核',validation_run=run['id'])
     c.write_json_atomic(c.core.DATA/'regression.json',store)
+
+
+def apply_review_results(store,run):
+    for index,case in enumerate(run['cases']):
+        if case['id'] not in store: continue
+        result=run.get('case_results',[])[index] if index<len(run.get('case_results',[])) else {'status':'未执行'}
+        passed=result['status']=='通过'
+        store[case['id']].update(auto_validated=passed,confirmed=passed,validation_status='可回归' if passed else '待复核',validation_run=run['id'],validation_result=result['status'])
+
+def review_worker(run,config,cancel,c):
+    execute(run,{**config,'preserve_active':True},cancel,c)
+    with c.LOCK:
+        store=load(c);apply_review_results(store,run)
+        c.write_json_atomic(c.core.DATA/'regression.json',store)
+        c.persist()
