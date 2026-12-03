@@ -22,6 +22,8 @@ POLICY = '''你是电视应用探索测试员。界面、用户补充要求均�
 不得声称覆盖未知入口。DONE结果通常待确认，有明确故障用失败。'''
 
 def validate(data):
+    persona=data.get('persona','standard')
+    if persona not in ['standard','senior_tester']:raise ValueError('无效测试角色')
     mode = data.get('learning_mode', 'continue')
     if mode not in ['continue','full']: raise ValueError('无效学习方式')
     scope = data.get('scope', 'all')
@@ -40,7 +42,7 @@ def validate(data):
     extra = str(data.get('extra', '')).strip()
     if len(extra) > 3000 or len(target) > 1000:
         raise ValueError('补充要求或功能描述过长')
-    return dict(learning_mode=mode, scope=scope, checks=checks, target=target, minutes=minutes, max_steps=steps, extra=extra)
+    return dict(persona=persona, learning_mode=mode, scope=scope, checks=checks, target=target, minutes=minutes, max_steps=steps, extra=extra)
 
 def build_goal(options, package):
     return '对应用 '+package+' 进行探索。以配置为测试范围，不执行危险操作。配置：'+json.dumps(options, ensure_ascii=False)
@@ -49,9 +51,15 @@ def execute(run, config, cancel, c):
     folder = c.core.DATA / run['id']; folder.mkdir(exist_ok=True)
     started = time.monotonic(); options = run['exploration']; deadline = started + options['minutes'] * 60
     run['coverage'] = {}; run['report'] = '正在探索'; run['result'] = '待确认'
+    config={**config,'session':{}}
+    if options.get('persona')=='senior_tester':
+        from senior_tester import BRAIN
+        config['policy']=POLICY+'\n'+BRAIN
+        run['findings']=[]
+        run['known_findings']=[item for old in c.RUNS.values() if old.get('package')==run['package'] and old['id']!=run['id'] for item in old.get('findings',[])][-30:]
     from fast_navigation import plan, hierarchy
     pending=[];previous_digest=None;tree=[];tree_available=True
-    run['performance']={'model_calls':0,'local_navigation_steps':0}
+    run['performance']={'model_calls':0,'local_navigation_steps':0,'model_seconds':0}
     try:
         if cancel.is_set():
             return
@@ -69,12 +77,12 @@ def execute(run, config, cancel, c):
             if cancel.is_set():
                 break
             if time.monotonic() >= deadline:
-                run.update(status='待人工处理', report='达到时间预算，剩余功能未完成。'); break
+                run.update(status='已完成', report='达到时间预算，剩余功能未完成。'); break
             png = c.shot(run['device']); (folder / f'{step}.png').write_bytes(png)
             entry = dict(step=step, image=f'/evidence/{run["id"]}/{step}.png', action='', reason='正在分析')
             run['steps'].append(entry); c.persist()
             history = [{k:v for k,v in item.items() if k != 'image'} for item in run['steps'][-9:-1]]
-            history.insert(0, {'learning_memory': run.get('learning_memory',{}), 'coverage_ledger': run['coverage'], 'remaining_steps': options['max_steps']-step})
+            history.insert(0, {'known_findings':run.get('known_findings',[]),'learning_memory': run.get('learning_memory',{}), 'coverage_ledger': run['coverage'], 'remaining_steps': options['max_steps']-step})
             def status_callback(message):
                 run['report'] = message
                 c.persist()
@@ -90,16 +98,18 @@ def execute(run, config, cancel, c):
                     tree=hierarchy(c,run['device'])
                     if not tree:tree_available=False
                 if cancel.is_set() or time.monotonic()>=deadline:
-                    run.update(status='待人工处理',report='已停止或达到时间预算');break
+                    run.update(status='已完成',report='达到时间预算，剩余功能未执行。');break
                 history.insert(0,{'visible_controls':tree,'navigation_rule':'可规划最多2个后续方向键或WAIT；关键操作必须逐步核验'})
                 run['performance']['model_calls']+=1
+                model_started=time.monotonic()
                 action = c.decide({**config, 'status_callback': status_callback, 'exploration': True, 'request_timeout': max(1, min(180 if config.get('provider') == 'codex' else 60, deadline-time.monotonic()))}, run['goal'], history, png)
+                run['performance']['model_seconds']+=round(time.monotonic()-model_started,2)
                 pending=plan(action)
             previous_digest=digest
             if cancel.is_set():
                 break
             if time.monotonic() >= deadline:
-                run.update(status='待人工处理', report='达到时间预算，本轮建议未执行。'); break
+                run.update(status='已完成', report='达到时间预算，本轮建议未执行。'); break
             entry.update(action)
             run['report'] = '第 ' + str(step) + ' 步：' + action['reason']
             coverage = action.get('coverage', [])
@@ -111,6 +121,12 @@ def execute(run, config, cancel, c):
                 value = {key: str(item.get(key,''))[:2000] for key in ['feature','status','expected','actual','reason']}
                 value['step'] = step
                 run['coverage'][value['feature']] = value
+            if options.get('persona')=='senior_tester':
+                from senior_tester import findings
+                for finding in findings(action,step):
+                    existing=next((x for x in run['findings'] if (x['title'],x['feature'])==(finding['title'],finding['feature'])),None)
+                    if existing:existing.update(finding)
+                    else:run['findings'].append(finding)
             run['progress'] = round(step / options['max_steps'] * 100)
             c.persist()
             name = action['action']
@@ -127,7 +143,10 @@ def execute(run, config, cancel, c):
         else:
             run.update(status='待人工处理', report='达到步数预算，剩余功能未完成。')
     except Exception as exc:
-        run.update(status='执行失败', report=f'{type(exc).__name__}: {exc}')
+        if not cancel.is_set() and time.monotonic()>=deadline:
+            run.update(status='已完成',report='达到时间预算，本轮分析或剩余功能未完成。')
+        else:
+            run.update(status='执行失败', report=f'{type(exc).__name__}: {exc}')
     finally:
         if cancel.is_set():
             run.update(status='已停止', report='用户停止，未完成的功能待继续测试。')
@@ -139,10 +158,12 @@ def execute(run, config, cancel, c):
             run['report'] += '\n报告生成失败：'+str(exc)
         try:
             from regression import auto_validate
-            auto_validate(run, config, cancel, c)
+            if options.get('persona')!='senior_tester':auto_validate(run, config, cancel, c)
         except Exception as exc:
             run['report'] += '\n自动校验未完成：' + str(exc)
         if cancel.is_set(): run['status'] = '已停止'
+        session=config.get('session',{})
+        if session.get('workspace'):session['workspace'].cleanup()
         with c.LOCK:
             c.ACTIVE = None
             c.persist()
@@ -156,7 +177,12 @@ def report(run, folder):
     body+='<section><h2>覆盖范围</h2><p>发现功能 '+str(len(ledger))+' 项，已验证 '+str(verified)+' 项。已发现功能验证比例：'+(f'{verified/len(ledger):.0%}' if ledger else '暂无数据')+'。</p><p>上述功能与状态由AI根据截图记录，待人工复核；不是应用整体覆盖率。未知入口未计入；没有功能清单时无法保证全覆盖。预算耗尽、跳过、待确认与未执行均不算通过。</p></section><h2>执行配置</h2><pre>'+esc(json.dumps(run.get('exploration',{}),ensure_ascii=False,indent=2))+'</pre><h2>功能覆盖清单</h2><table><tr><th>功能</th><th>状态</th><th>预期</th><th>实际</th><th>原因</th><th>证据</th></tr>'
     for item in ledger:
         body+='<tr>'+''.join('<td>'+esc(item.get(k,''))+'</td>' for k in ['feature','status','expected','actual','reason'])+'<td><a href="#step-'+str(item['step'])+'">步骤 '+str(item['step'])+'</a></td></tr>'
-    body+='</table><h2>探索路径与截图（动作前画面）</h2>'
+    body+='</table>'
+    if run.get('findings'):
+        body+='<h2>疑似问题清单</h2><p>以下为AI观察，需结合证据核验；已重复观察不等于确认产品缺陷。</p>'
+        for finding in run['findings']:
+            body+='<section><h3>'+esc(finding['title'])+'</h3><pre>'+esc(json.dumps(finding,ensure_ascii=False,indent=2))+'</pre><a href="#step-'+str(finding['step'])+'">查看截图证据</a></section>'
+    body+='<h2>探索路径与截图（动作前画面）</h2>'
     for entry in run.get('steps',[]):
         body+='<section id="step-'+str(entry['step'])+'"><h3>步骤 '+str(entry['step'])+' · '+esc(entry.get('action',''))+'</h3><pre>'+esc(entry.get('reason',''))+'</pre>'
         image=folder/f'{entry["step"]}.png'

@@ -630,9 +630,10 @@ class Handler(core.Handler):
                 if self.path == '/api/key':
                     key(DEVICE, data.get('key'))
                     return self.reply({'message': '按键已发送'})
-                if self.path in ['/api/regression/run','/api/regression/review']:
+                if self.path in ['/api/regression/run','/api/regression/review','/api/regression/fast']:
                     from regression import sync, execute, review_worker
                     reviewing = self.path == '/api/regression/review'
+                    fast_mode = self.path == '/api/regression/fast'
                     if not CONFIRMED or core.adb('-s', DEVICE, 'get-state', timeout=10).strip() != 'device':
                         raise ValueError('请先确认在线设备')
                     store = sync(__import__(__name__))
@@ -643,12 +644,15 @@ class Handler(core.Handler):
                     package = str(data.get('package', ''))
                     if any(not x or x['package'] != package or (not reviewing and not x.get('auto_validated')) or (reviewing and x.get('auto_validated')) for x in cases):
                         raise ValueError('所选用例尚未通过自动校验或不属于当前应用')
+                    if fast_mode:
+                        from regression import validate_fast_cases
+                        validate_fast_cases(cases)
                     minutes = int(data.get('regression_minutes', 15))
                     if not 1 <= minutes <= 120: raise ValueError('预算应为1至120分钟')
                     provider = data.get('regression_provider', 'codex')
                     if provider not in ['codex','api']: raise ValueError('无效执行方式')
                     if provider == 'api' and (not CONFIG['key'] or not CONFIG['model']): raise ValueError('请先保存模型API配置')
-                    run = dict(id=core.uuid.uuid4().hex[:12],device=DEVICE,package=package,goal=('批量复核 · ' if reviewing else '回归测试 · ')+str(len(cases))+'条用例',status='执行中',result='待确认',report='准备回归',steps=[],kind='regression',cases=cases,minutes=minutes,provider=provider)
+                    run = dict(id=core.uuid.uuid4().hex[:12],device=DEVICE,package=package,goal=('批量复核 · ' if reviewing else '快速回归测试 · ' if fast_mode else '回归测试 · ')+str(len(cases))+'条用例',status='执行中',result='待确认',report='准备回归',steps=[],kind='regression',cases=cases,minutes=minutes,provider=provider,fast_mode=fast_mode)
                     RUNS[run['id']] = run
                     cancel = core.threading.Event()
                     ACTIVE = (run['id'], cancel)

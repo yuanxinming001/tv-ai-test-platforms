@@ -1,4 +1,6 @@
 """Local Codex screenshot adapter; no credential extraction."""
+from contextlib import nullcontext
+import re
 import json
 import os
 from pathlib import Path
@@ -20,13 +22,29 @@ def decide(config, goal, history, png):
     from exploration import POLICY
     cancel = config.get('cancel')
     timeout = config.get('request_timeout', 60)
-    with tempfile.TemporaryDirectory(prefix='tv-codex-') as directory:
+    session=config.get('session')
+    if session is not None and 'workspace' not in session:
+        session['workspace']=tempfile.TemporaryDirectory(prefix='tv-codex-session-')
+    context=nullcontext(session['workspace'].name) if session is not None else tempfile.TemporaryDirectory(prefix='tv-codex-')
+    with context as directory:
         root = Path(directory)
         image = root/'screen.png'; image.write_bytes(png)
         output = root/'answer.json'
+        resumed=bool(session and session.get('id'))
         prompt = config.get('policy', POLICY) + '\n仅分析附图并返回JSON，不调用工具、不执行命令，不读取其他文件。遥控动作由外部平台执行。\n' + json.dumps({'goal':goal,'history':history},ensure_ascii=False)
+        if resumed:
+            prompt='继续同一测试任务，只分析新截图；遵守原安全规则与JSON协议，不调用工具。历史新增：'+json.dumps({'goal':goal if config.get('baseline_png') else '继续原目标，优先未覆盖入口','history':history[-4:]},ensure_ascii=False)
         (root/'prompt.txt').write_text(prompt,encoding='utf-8')
         command = [executable(), 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'features.apps=false', '-c', 'features.plugins=false', '-C', directory, '--image', str(image), '--output-last-message', str(output), '-']
+        if session is not None:
+            command.remove('--ephemeral')
+            command.insert(2,'--json')
+            if resumed:
+                insert=command.index('--image')
+                command.remove('--json')
+                insert=command.index('--image')
+                command[insert:insert]=['resume','--json']
+                command[-1:-1]=[session['id']]
         if config.get('baseline_png'):
             baseline = root/'baseline.png'; baseline.write_bytes(config['baseline_png'])
             command[-1:-1] = ['--image', str(baseline)]
@@ -69,6 +87,12 @@ def decide(config, goal, history, png):
                     process.kill(); process.wait()
         if process.returncode or not output.exists():
             raise ValueError('本机 Codex 执行失败，请在服务所在账号下运行 codex login status 检查登录和额度')
+        if session is not None:
+            for line in (root/'events.log').read_text(encoding='utf-8',errors='replace').splitlines():
+                try:
+                    event=json.loads(line)
+                    if event.get('type')=='thread.started' and re.fullmatch(r'[0-9a-fA-F-]{36}',str(event.get('thread_id',''))): session['id']=event['thread_id']
+                except (ValueError,TypeError):pass
         raw = output.read_text(encoding='utf-8').strip()
         if raw.startswith('```'):
             raw='\n'.join(raw.splitlines()[1:-1])

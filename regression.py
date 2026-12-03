@@ -1,4 +1,5 @@
 """Confirmed learning paths and checkpoint-based regression."""
+import hashlib
 import base64
 import html
 import json
@@ -60,7 +61,10 @@ def evidence(c,url):
 
 def execute(run,config,cancel,c):
     folder=c.core.DATA/run['id'];folder.mkdir(exist_ok=True);started=time.monotonic();deadline=started+run['minutes']*60
+    config={**config,'session':{}}
     run['case_results']=[]
+    successful_checks={};last_case=None
+    run['performance']={'model_calls':0,'model_seconds':0,'local_checks':0,'reused_navigation_steps':0}
     def check_budget():
         if cancel.is_set(): raise InterruptedError('用户停止')
         if time.monotonic()>=deadline: raise TimeoutError('达到回归时间预算')
@@ -68,37 +72,58 @@ def execute(run,config,cancel,c):
         check_budget(); number=len(run['steps'])+1;png=c.shot(run['device']);(folder/f'{number}.png').write_bytes(png)
         entry=dict(step=number,image=f'/evidence/{run["id"]}/{number}.png',baseline=baseline,expected=expected,reason='检查中',action='CHECK')
         run['steps'].append(entry);run['report']='正在验证 '+label;c.persist()
-        answer=c.decide({**config,'policy':VERIFY,'baseline_png':evidence(c,baseline),'request_timeout':max(1,min(180,deadline-time.monotonic()))},'仅验证此检查点，第一张为当前截图，第二张为基线。人工预期：'+expected,[],png)
+        reference=evidence(c,baseline)
+        signature=(hashlib.sha256(png).hexdigest(),hashlib.sha256(reference).hexdigest(),expected)
+        if signature in successful_checks:
+            answer=dict(reason='当前画面、基线和预期均与本次已通过检查完全一致，复用结果',result='通过')
+            run['performance']['local_checks']+=1
+        else:
+            model_started=time.monotonic();run['performance']['model_calls']+=1
+            try:
+                answer=c.decide({**config,'policy':VERIFY,'baseline_png':evidence(c,baseline),'request_timeout':max(1,min(180,deadline-time.monotonic()))},'仅验证此检查点，第一张为当前截图，第二张为基线。人工预期：'+expected,[],png)
+            finally:run['performance']['model_seconds']+=round(time.monotonic()-model_started,2)
+            if answer.get('result')=='通过':successful_checks[signature]=True
         check_budget();entry.update(reason=answer['reason'],result=answer.get('result','待确认'))
         if entry['result'] not in ['通过','失败','待确认']: entry['result']='待确认'
         c.persist();return entry['result']
     try:
         for index,case in enumerate(run['cases']):
             check_budget();item=dict(name=case['name'],status='未执行',reason='');run['case_results'].append(item)
-            c.core.adb('-s',run['device'],'shell','am','force-stop',run['package'])
-            check_budget();c.core.adb('-s',run['device'],'shell','monkey','-p',run['package'],'-c','android.intent.category.LAUNCHER','1')
-            if cancel.wait(2): check_budget()
-            for action in case['path']:
+            prefix=0
+            if last_case and case.get('source') and last_case.get('source')==case.get('source'):
+                old=last_case['path'];new=case['path']
+                if len(new)>=len(old) and all(a==b for a,b in zip(old,new)):prefix=len(old)
+            if not prefix:
+                c.core.adb('-s',run['device'],'shell','am','force-stop',run['package'])
+                check_budget();c.core.adb('-s',run['device'],'shell','monkey','-p',run['package'],'-c','android.intent.category.LAUNCHER','1')
+                if cancel.wait(2): check_budget()
+            run['performance']['reused_navigation_steps']+=prefix
+            last_case=None
+            for action in case['path'][prefix:]:
                 check_budget()
                 # Verify before confirmation to avoid activating a different or dangerous control.
-                if action['action']=='OK':
+                if action['action']=='OK' and not run.get('fast_mode'):
                     result=check(action['expected'],action['image'],case['name']+' · 确认前')
                     if result!='通过':
                         item.update(status=result,reason='确认前页面或焦点不符合基线，已停止此路径');break
                 if action['action'] not in ['UP','DOWN','LEFT','RIGHT','OK','BACK','WAIT']: raise ValueError('非法回放动作')
                 if action['action']!='WAIT': c.key(run['device'],action['action'])
-                if cancel.wait(2): check_budget()
+                if cancel.wait(0.7 if action['action'] in ['UP','DOWN','LEFT','RIGHT'] else 2): check_budget()
             else:
                 result=check(case['expected'],case['image'],case['name']);item.update(status=result,reason='详见检查点截图和比较依据')
+                if result=='通过':last_case=case
             run['progress']=round((index+1)/len(run['cases'])*100);c.persist()
         run.update(status='已完成',result='失败' if any(x['status']=='失败' for x in run['case_results']) else '通过' if all(x['status']=='通过' for x in run['case_results']) else '待确认',report='回归执行结束，结果限于已选择用例。')
     except Exception as exc:
-        run.update(status='已停止' if cancel.is_set() else '执行失败',result='待确认',report=str(exc))
+        expired=not cancel.is_set() and time.monotonic()>=deadline
+        run.update(status='已停止' if cancel.is_set() else '已完成' if expired else '执行失败',result='失败' if any(x['status']=='失败' for x in run['case_results']) else '待确认',report='达到时间预算，剩余用例未执行。' if expired else str(exc))
     finally:
         done=len(run['case_results'])
         for case in run['cases'][done:]: run['case_results'].append(dict(name=case['name'],status='未执行',reason='任务提前结束'))
         if run['case_results'] and run['case_results'][-1]['status']=='未执行':run['case_results'][-1]['reason']='未完成，任务提前结束'
         run['elapsed_seconds']=round(time.monotonic()-started,1)
+        session=config.get('session',{})
+        if session.get('workspace'):session['workspace'].cleanup()
         try: run['report_url']=report(run,folder,c)
         finally:
             with c.LOCK:
@@ -108,6 +133,8 @@ def execute(run,config,cancel,c):
 def report(run,folder,c=None):
     esc=lambda value:html.escape(str(value));body='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>回归测试报告</title><style>body{font:16px system-ui;max-width:1100px;margin:auto;padding:24px}pre{white-space:pre-wrap}img{width:48%;vertical-align:top}section{border:1px solid #ddd;padding:16px;margin:16px 0}</style><h1>回归测试报告</h1>'
     body+='<p>'+esc(run['device'])+' / '+esc(run['package'])+' · '+esc(run.get('started_at',''))+'</p><p>'+esc(run['status'])+' · '+esc(run['result'])+'</p><pre>'+esc(run.get('report',''))+'</pre><p>仅统计选中用例；基线由自动回放校验建立，结果表示与学习基线一致，截图比较无法验证音频、流畅度与全部功能。</p>'
+    body+='<p>模式：'+('快速回归：仅验证终点，中途页面走偏可能漏检。' if run.get('fast_mode') else '严格回归：确认前及终点验证。')+'</p>'
+    body+='<h2>执行效率</h2><pre>'+esc(json.dumps(run.get('performance',{}),ensure_ascii=False,indent=2))+'</pre>'
     for item in run.get('case_results',[]): body+='<section><h2>'+esc(item['name'])+' · '+esc(item['status'])+'</h2><p>'+esc(item['reason'])+'</p></section>'
     for case in run['cases']:body+='<details><summary>'+esc(case['name'])+'：基线与回放路径</summary><pre>'+esc(json.dumps(case,ensure_ascii=False,indent=2))+'</pre></details>'
     for step in run['steps']:
@@ -168,3 +195,10 @@ def review_worker(run,config,cancel,c):
         store=load(c);apply_review_results(store,run)
         c.write_json_atomic(c.core.DATA/'regression.json',store)
         c.persist()
+
+
+def validate_fast_cases(cases):
+    for case in cases:
+        content=case.get('name','')+' '+case.get('expected','')+' '+' '.join(x.get('expected','') for x in case['path'])
+        if re.search(r'支付|购买|删除|恢复出厂|清除数据|修改账号|提交.{0,6}反馈|注销|卸载',content):
+            raise ValueError('快速回归不支持包含敏感操作的路径，请使用严格回归')
