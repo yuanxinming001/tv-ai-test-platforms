@@ -78,6 +78,9 @@ def reconcile_task():
                 pass
 
 def start_task(run, cancel, target, args):
+    from task_titles import initialize
+    alias_file=core.ROOT/'app-aliases.json'
+    initialize(run, core.json.loads(alias_file.read_text(encoding='utf-8')) if alias_file.exists() else {})
     run.setdefault('started_at', datetime.now(timezone.utc).isoformat(timespec='seconds'))
     global ACTIVE
     def guarded():
@@ -133,6 +136,9 @@ def decide(config, goal, history, png):
         from exploration import POLICY
         prompt = POLICY
     prompt = config.get('policy', prompt)
+    if config.get('task_title_context'):
+        from task_titles import PROMPT
+        prompt += '\n'+PROMPT+'\n任务摘要：'+core.json.dumps(config['task_title_context'],ensure_ascii=False)
     payload = {'model': config['model'], 'messages': [{'role': 'system', 'content': prompt},
         {'role': 'user', 'content': [{'type': 'text', 'text': core.json.dumps({'goal': goal, 'history': history}, ensure_ascii=False)},
         {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode()}}]}]}
@@ -630,6 +636,10 @@ class Handler(core.Handler):
                 if self.path == '/api/key':
                     key(DEVICE, data.get('key'))
                     return self.reply({'message': '按键已发送'})
+                if self.path == '/api/regression/delete':
+                    from regression import delete_pending
+                    delete_pending(str(data.get('id','')),str(data.get('package','')),__import__(__name__))
+                    return self.reply({'message':'用例已删除'})
                 if self.path in ['/api/regression/run','/api/regression/review','/api/regression/fast']:
                     from regression import sync, execute, review_worker
                     reviewing = self.path == '/api/regression/review'

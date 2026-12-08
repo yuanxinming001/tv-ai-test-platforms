@@ -16,6 +16,9 @@ def load(c):
 def drafts(run, c):
     if run.get('kind')!='ai' or not run.get('normalized_start'):
         return []
+    if run.get('page_inspection'):
+        from page_learning import page_cases
+        return page_cases(run)
     steps=run.get('steps',[]); result=[]
     # Each checkpoint image precedes the action at the same step.
     for i, step in enumerate(steps):
@@ -33,11 +36,14 @@ def drafts(run, c):
     return result
 
 def sync(c):
-    store=load(c)
+    removed_file=c.core.DATA/'deleted-cases.json'
+    removed=set(json.loads(removed_file.read_text(encoding='utf-8'))) if removed_file.exists() else set()
+    store={key:value for key,value in load(c).items() if key not in removed}
+    source_order={key:i for i,key in enumerate(c.RUNS)}
     for run in c.RUNS.values():
         if run['status'] not in ['执行中','停止中']:
             for case in drafts(run,c):
-                if case['id'] in store: continue
+                if case['id'] in removed or case['id'] in store: continue
                 signature = lambda item: (item['package'], item.get('app_version','unknown'), tuple(x['action'] for x in item['path']), item.get('feature') or item['expected'])
                 duplicate = next((item for item in store.values() if signature(item)==signature(case)), None)
                 if duplicate and (duplicate.get('auto_validated') or source_order.get(duplicate['source'],-1)>=source_order.get(case['source'],-1)): continue
@@ -62,6 +68,10 @@ def evidence(c,url):
 def execute(run,config,cancel,c):
     folder=c.core.DATA/run['id'];folder.mkdir(exist_ok=True);started=time.monotonic();deadline=started+run['minutes']*60
     config={**config,'session':{}}
+    from task_titles import initialize, accept
+    alias_file=c.core.DATA.parent/'app-aliases.json'
+    aliases=json.loads(alias_file.read_text(encoding='utf-8')) if alias_file.exists() else {}
+    config['task_title_context']=initialize(run,aliases)
     run['case_results']=[]
     successful_checks={};last_case=None
     run['performance']={'model_calls':0,'model_seconds':0,'local_checks':0,'reused_navigation_steps':0}
@@ -80,9 +90,11 @@ def execute(run,config,cancel,c):
         else:
             model_started=time.monotonic();run['performance']['model_calls']+=1
             try:
-                answer=c.decide({**config,'policy':VERIFY,'baseline_png':evidence(c,baseline),'request_timeout':max(1,min(180,deadline-time.monotonic()))},'仅验证此检查点，第一张为当前截图，第二张为基线。人工预期：'+expected,[],png)
+                answer=c.decide({**config,'policy':VERIFY+(' 本用例仅检查页面身份及可见异常，不验证业务功能或要求动态内容完全相同。' if case.get('visual_only') else ''),'baseline_png':evidence(c,baseline),'request_timeout':max(1,min(180,deadline-time.monotonic()))},'仅验证此检查点，第一张为当前截图，第二张为基线。人工预期：'+expected,[],png)
             finally:run['performance']['model_seconds']+=round(time.monotonic()-model_started,2)
             if answer.get('result')=='通过':successful_checks[signature]=True
+        accept(run,answer)
+        if run.get('title_source')=='AI':config.pop('task_title_context',None)
         check_budget();entry.update(reason=answer['reason'],result=answer.get('result','待确认'))
         if entry['result'] not in ['通过','失败','待确认']: entry['result']='待确认'
         c.persist();return entry['result']
@@ -175,10 +187,7 @@ def auto_validate(source, config, cancel, c):
     c.RUNS[run['id']]=run;c.persist()
     execute(run,{**config,'preserve_active':True},cancel,c)
     store=load(c)
-    for index,item in enumerate(cases):
-        result=run.get('case_results',[])[index] if index<len(run.get('case_results',[])) else {'status':'未执行'}
-        passed=result['status']=='通过'
-        store[item['id']].update(auto_validated=passed,confirmed=passed,validation_status='可回归' if passed else '待复核',validation_run=run['id'])
+    apply_review_results(store,run)
     c.write_json_atomic(c.core.DATA/'regression.json',store)
 
 
@@ -187,7 +196,7 @@ def apply_review_results(store,run):
         if case['id'] not in store: continue
         result=run.get('case_results',[])[index] if index<len(run.get('case_results',[])) else {'status':'未执行'}
         passed=result['status']=='通过'
-        store[case['id']].update(auto_validated=passed,confirmed=passed,validation_status='可回归' if passed else '待复核',validation_run=run['id'],validation_result=result['status'])
+        store[case['id']].update(auto_validated=passed,confirmed=passed,validation_status='可回归' if passed else '需修正' if result['status']=='失败' else '待复核',validation_run=run['id'],validation_result=result['status'],validation_reason=result.get('reason','未完成验证'),needs_repair=result['status']=='失败')
 
 def review_worker(run,config,cancel,c):
     execute(run,{**config,'preserve_active':True},cancel,c)
@@ -202,3 +211,15 @@ def validate_fast_cases(cases):
         content=case.get('name','')+' '+case.get('expected','')+' '+' '.join(x.get('expected','') for x in case['path'])
         if re.search(r'支付|购买|删除|恢复出厂|清除数据|修改账号|提交.{0,6}反馈|注销|卸载',content):
             raise ValueError('快速回归不支持包含敏感操作的路径，请使用严格回归')
+
+
+def delete_pending(case_id,package,c):
+    store=sync(c);case=store.get(case_id)
+    if not case or case['package']!=package:raise ValueError('用例不存在或不属于当前应用')
+    if case.get('auto_validated'):raise ValueError('只允许删除待复核用例')
+    path=c.core.DATA/'deleted-cases.json'
+    removed=set(json.loads(path.read_text(encoding='utf-8'))) if path.exists() else set()
+    removed.add(case_id)
+    c.write_json_atomic(path,sorted(removed))
+    store.pop(case_id)
+    c.write_json_atomic(c.core.DATA/'regression.json',store)

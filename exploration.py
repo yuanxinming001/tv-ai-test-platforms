@@ -51,12 +51,18 @@ def execute(run, config, cancel, c):
     folder = c.core.DATA / run['id']; folder.mkdir(exist_ok=True)
     started = time.monotonic(); options = run['exploration']; deadline = started + options['minutes'] * 60
     run['coverage'] = {}; run['report'] = '正在探索'; run['result'] = '待确认'
-    config={**config,'session':{}}
+    from page_learning import PAGE_POLICY
+    run['page_inspection']=True
+    config={**config,'session':{},'policy':POLICY+'\n'+PAGE_POLICY}
     if options.get('persona')=='senior_tester':
         from senior_tester import BRAIN
         config['policy']=POLICY+'\n'+BRAIN
         run['findings']=[]
         run['known_findings']=[item for old in c.RUNS.values() if old.get('package')==run['package'] and old['id']!=run['id'] for item in old.get('findings',[])][-30:]
+    from task_titles import initialize, accept
+    alias_file=c.core.DATA.parent/'app-aliases.json'
+    aliases=json.loads(alias_file.read_text(encoding='utf-8')) if alias_file.exists() else {}
+    config['task_title_context']=initialize(run,aliases)
     from fast_navigation import plan, hierarchy
     pending=[];previous_digest=None;tree=[];tree_available=True
     run['performance']={'model_calls':0,'local_navigation_steps':0,'model_seconds':0}
@@ -79,7 +85,7 @@ def execute(run, config, cancel, c):
             if time.monotonic() >= deadline:
                 run.update(status='已完成', report='达到时间预算，剩余功能未完成。'); break
             png = c.shot(run['device']); (folder / f'{step}.png').write_bytes(png)
-            entry = dict(step=step, image=f'/evidence/{run["id"]}/{step}.png', action='', reason='正在分析')
+            entry = dict(screen_hash=hashlib.sha256(png).hexdigest(),step=step, image=f'/evidence/{run["id"]}/{step}.png', action='', reason='正在分析')
             run['steps'].append(entry); c.persist()
             history = [{k:v for k,v in item.items() if k != 'image'} for item in run['steps'][-9:-1]]
             history.insert(0, {'known_findings':run.get('known_findings',[]),'learning_memory': run.get('learning_memory',{}), 'coverage_ledger': run['coverage'], 'remaining_steps': options['max_steps']-step})
@@ -110,6 +116,8 @@ def execute(run, config, cancel, c):
                 break
             if time.monotonic() >= deadline:
                 run.update(status='已完成', report='达到时间预算，本轮建议未执行。'); break
+            accept(run,action)
+            if run.get('title_source')=='AI':config.pop('task_title_context',None)
             entry.update(action)
             run['report'] = '第 ' + str(step) + ' 步：' + action['reason']
             coverage = action.get('coverage', [])
@@ -173,6 +181,7 @@ def report(run, folder):
     ledger=list(run.get('coverage',{}).values()); verified=sum(x['status']=='已验证' for x in ledger)
     body='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>AI探索覆盖报告</title><style>body{font:16px system-ui;max-width:1100px;margin:32px auto;padding:20px;color:#20324d}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:10px;text-align:left}pre{white-space:pre-wrap;overflow-wrap:anywhere}img{max-width:700px;width:100%}section{padding:18px;background:#f3f6fa;margin:16px 0}</style><h1>AI 探索覆盖报告</h1>'
     body+='<p>模型调用 '+esc(run.get('performance',{}).get('model_calls',0))+' 次 · 本地导航 '+esc(run.get('performance',{}).get('local_navigation_steps',0))+' 步</p>'
+    body+='<h2>'+esc(run.get('title',''))+'</h2>'
     body+='<p>任务 '+esc(run['id'])+' · 设备 '+esc(run['device'])+' · 应用 '+esc(run['package'])+'</p><p>'+esc(run['status'])+' / '+esc(run['result'])+' · 耗时 '+esc(run.get('elapsed_seconds',0))+' 秒</p><pre>'+esc(run.get('report',''))+'</pre>'
     body+='<section><h2>覆盖范围</h2><p>发现功能 '+str(len(ledger))+' 项，已验证 '+str(verified)+' 项。已发现功能验证比例：'+(f'{verified/len(ledger):.0%}' if ledger else '暂无数据')+'。</p><p>上述功能与状态由AI根据截图记录，待人工复核；不是应用整体覆盖率。未知入口未计入；没有功能清单时无法保证全覆盖。预算耗尽、跳过、待确认与未执行均不算通过。</p></section><h2>执行配置</h2><pre>'+esc(json.dumps(run.get('exploration',{}),ensure_ascii=False,indent=2))+'</pre><h2>功能覆盖清单</h2><table><tr><th>功能</th><th>状态</th><th>预期</th><th>实际</th><th>原因</th><th>证据</th></tr>'
     for item in ledger:

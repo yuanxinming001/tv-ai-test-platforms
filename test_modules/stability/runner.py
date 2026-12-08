@@ -18,7 +18,7 @@ def validate(data):
         raise ValueError('运行时长应为1至1440分钟')
     if not math.isfinite(interval) or not 0.5 <= interval <= 3600:
         raise ValueError('采样间隔应为0.5至3600秒')
-    if mode not in ['monitor', 'random', 'directional', 'custom']:
+    if mode not in ['monitor', 'random', 'directional', 'custom', 'mobile']:
         raise ValueError('未知稳定性场景')
     steps = []
     if mode == 'custom':
@@ -81,7 +81,7 @@ def execute(device, package, config, cancel, adb, emit, folder):
         while not cancel.is_set() and time.monotonic() < deadline:
             if collector.poll() is not None:
                 raise RuntimeError('日志采集已中断，测试证据不完整')
-            if config['mode'] in ['random', 'directional', 'custom']:
+            if config['mode'] in ['random', 'directional', 'custom', 'mobile']:
                 window = adb('-s', device, 'shell', 'dumpsys', 'window', 'windows', timeout=10)
                 focus = re.search(r'mCurrentFocus=.*?\s([\w.]+)/', window)
                 if focus and focus.group(1) != package:
@@ -104,6 +104,25 @@ def execute(device, package, config, cancel, adb, emit, folder):
                 actions += 1
                 if cancel.is_set():
                     return
+                if config['mode']=='mobile':
+                    remaining=deadline-time.monotonic()
+                    throttle=round(config.get('key_interval',0.3)*1000)
+                    count=min(10,int(remaining/(throttle/1000+0.1)))
+                    if count<1:return
+                    command=['monkey','-p',package,'-s',str(rng.randrange(1,2147483647)),'--throttle',str(throttle),'--pct-syskeys','0','--pct-appswitch','0','-v',str(count)]
+                    action={'sequence':actions,'elapsed_seconds':round(time.monotonic()-started,2),'command':command,'status':'planned'}
+                    def mobile_record():
+                        with (folder/'actions.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(action,ensure_ascii=False)+'\n')
+                    mobile_record()
+                    try:
+                        output=adb('-s',device,'shell',*command,timeout=15)
+                        with (folder/'monkey.log').open('a',encoding='utf-8') as f:f.write(output+'\n')
+                        if re.search(r'Monkey aborted|CRASH:|ANR|No activities found|Error:',output,re.I):raise RuntimeError('Monkey异常终止，详见monkey.log')
+                        action['status']='sent'
+                    except Exception:
+                        action['status']='failed';mobile_record();raise
+                    mobile_record();emit('手机Monkey压力测试','第'+str(actions)+'批：'+str(count)+'个事件',min(99,int(elapsed/(config['duration']*60)*100)))
+                    return
                 if config['mode'] == 'custom':
                     name = config['steps'][(actions - 1) % len(config['steps'])]
                     code = dict(keys)[name]
@@ -125,7 +144,7 @@ def execute(device, package, config, cancel, adb, emit, folder):
                 emit('指定步骤' if config['mode'] == 'custom' else '随机按键', f'第{actions}次：{name}（keycode {code}）', min(99, int(elapsed/(config['duration']*60)*100)))
             emit('运行中', f'已运行 {int(elapsed)} 秒，采样 {samples} 次，进程正常', min(99, int(elapsed / (config['duration'] * 60) * 100)))
             next_sample = min(deadline, time.monotonic() + config['interval'])
-            if config['mode'] in ['random', 'directional', 'custom']:
+            if config['mode'] in ['random', 'directional', 'custom', 'mobile']:
                 while not cancel.is_set() and time.monotonic() < next_sample:
                     tick = time.monotonic()
                     send_action()
@@ -142,7 +161,8 @@ def execute(device, package, config, cancel, adb, emit, folder):
                 collector.wait()
         log_file.close()
     logs = (folder / 'logcat.txt').read_text(encoding='utf-8', errors='replace')
-    events = [line for line in logs.splitlines() if (('am_crash' in line or 'am_anr' in line or 'ANR in ' in line or 'Process: ' in line) and re.search(r'(?<![\w.])' + re.escape(package) + r'(?![\w.])', line))]
+    from reporting.crash_evidence import extract
+    events=[item['marker'] for item in extract(logs,package)]
     result = '失败' if failures or events else '待确认'
     report = f'采样次数：{samples}\n进程缺失：{failures}\n疑似崩溃/ANR日志：{len(events)}\n日志与内存原始数据已保存。\n' + '\n'.join(events[:20])
     if not failures and not events:
