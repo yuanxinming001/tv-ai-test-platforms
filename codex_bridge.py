@@ -28,7 +28,7 @@ def decide(config, goal, history, png):
     context=nullcontext(session['workspace'].name) if session is not None else tempfile.TemporaryDirectory(prefix='tv-codex-')
     with context as directory:
         root = Path(directory)
-        image = root/'screen.png'; image.write_bytes(png)
+        image = root/'screen.png'; image.write_bytes(png) if png is not None else None
         output = root/'answer.json'
         resumed=bool(session and session.get('id'))
         prompt = config.get('policy', POLICY) + '\n仅分析附图并返回JSON，不调用工具、不执行命令，不读取其他文件。遥控动作由外部平台执行。\n' + json.dumps({'goal':goal,'history':history},ensure_ascii=False)
@@ -39,6 +39,8 @@ def decide(config, goal, history, png):
             prompt += '\n'+PROMPT+'\n任务摘要：'+json.dumps(config['task_title_context'],ensure_ascii=False)
         (root/'prompt.txt').write_text(prompt,encoding='utf-8')
         command = [executable(), 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'features.apps=false', '-c', 'features.plugins=false', '-C', directory, '--image', str(image), '--output-last-message', str(output), '-']
+        if png is None:
+            pos=command.index('--image');del command[pos:pos+2]
         if session is not None:
             command.remove('--ephemeral')
             command.insert(2,'--json')

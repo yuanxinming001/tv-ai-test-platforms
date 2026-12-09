@@ -449,6 +449,10 @@ class Handler(core.Handler):
             run = RUNS.get(match.group(1))
             if not run or run['status'] in ['执行中', '停止中']:
                 return self.reply({'error': '任务尚未结束或不存在'}, 400)
+            if run.get('kind') == 'review':
+                from submission_report import generate
+                generate(run,folder)
+                return self.reply((folder/'report.html').read_text(encoding='utf-8'),content_type='text/html; charset=utf-8')
             if run.get('kind') == 'regression':
                 return self.reply((folder / 'report.html').read_text(encoding='utf-8'), content_type='text/html; charset=utf-8')
             if run.get('kind') == 'ai':
@@ -515,6 +519,19 @@ class Handler(core.Handler):
             origin = self.headers.get('Origin')
             if origin and urlsplit(origin).netloc != self.headers.get('Host'):
                 return self.reply({'error': '不允许跨站请求'}, 403)
+            if self.path == '/api/review/upload':
+                size=int(self.headers.get('Content-Length','0'))
+                if not 0<size<=100*1024*1024:raise ValueError('APK上传大小需在100MB以内，较大文件请用本地路径')
+                uploads=core.DATA/'review-uploads';uploads.mkdir(exist_ok=True)
+                target=uploads/(core.uuid.uuid4().hex+'.apk')
+                with target.open('wb') as out:
+                    remaining=size
+                    while remaining:
+                        chunk=self.rfile.read(min(1024*1024,remaining))
+                        if not chunk:raise ValueError('APK上传中断')
+                        out.write(chunk);remaining-=len(chunk)
+                from apk_local import inspect_apk
+                return self.reply(inspect_apk(str(target.resolve())))
             if self.headers.get_content_type() != 'application/json':
                 raise ValueError('仅接受JSON')
             size = int(self.headers.get('Content-Length', '0'))
@@ -524,6 +541,15 @@ class Handler(core.Handler):
             if not isinstance(data, dict):
                 raise ValueError('请求必须是对象')
             with LOCK:
+                if self.path == '/api/review/repo':
+                    from review_summary import repository_defaults
+                    return self.reply(repository_defaults(data.get('repo','')))
+                if self.path == '/api/review/summary':
+                    from review_summary import summarize
+                    return self.reply(summarize(data))
+                if self.path == '/api/review/apk/read':
+                    from apk_local import inspect_apk
+                    return self.reply(inspect_apk(data.get('path','')))
                 if self.path == '/api/config':
                     base = str(data.get('base_url', '')).strip().rstrip('/')
                     parts = urlsplit(base)
@@ -544,6 +570,22 @@ class Handler(core.Handler):
                 reconcile_task()
                 if ACTIVE:
                     raise ValueError('当前有任务运行，请先停止并等待结束')
+                if self.path == '/api/pool/rename':
+                    serial=str(data.get('device',''));name=str(data.get('name','')).strip()
+                    if serial not in POOL or not 1<=len(name)<=80:raise ValueError('设备不存在或名称需1至80字')
+                    POOL[serial]['name']=name;save_pool()
+                    return self.reply({'message':'设备备注已保存'})
+                if self.path == '/api/review/run':
+                    from submission_review import execute
+                    from apk_local import inspect_apk
+                    from review_summary import summarize
+                    review={key:str(data.get(key,'')) for key in ['repo','current','base']}
+                    summarize(review);meta=inspect_apk(data.get('apk_path',''))
+                    if data.get('device_test') and not CONFIRMED:raise ValueError('请先确认真机设备，或关闭真机验证')
+                    run=dict(id=core.uuid.uuid4().hex[:12],kind='review',goal='提测审查',package='待解析APK',device=DEVICE if data.get('device_test') else '未选择真机',device_test=bool(data.get('device_test')),apk_path=meta['path'],review=review,status='执行中',result='待确认',report='准备代码审查',steps=[])
+                    RUNS[run['id']]=run;cancel=core.threading.Event();ACTIVE=(run['id'],cancel)
+                    start_task(run,cancel,execute,(run,{},cancel,__import__(__name__)))
+                    return self.reply({'message':'审查已启动','id':run['id']},201)
                 if self.path == '/api/pool/save':
                     address = str(data.get('address', '')).strip()
                     ip, sep, port = address.partition(':')
